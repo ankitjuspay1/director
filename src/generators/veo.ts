@@ -1,85 +1,65 @@
 /**
- * Google Veo 3.1 video generator via Vertex AI REST API.
+ * Google Veo 3.1 video generator via `NeuroLink.generate({output: {mode: 'video'}})`.
+ *
+ * Veo is image-to-video. Provide an `inputImage` (Buffer or path); if omitted,
+ * NeuroLink will derive a keyframe from the prompt automatically.
+ *
  * Requires GOOGLE_CLOUD_PROJECT and GOOGLE_APPLICATION_CREDENTIALS.
  */
 import fs from 'fs/promises';
 import path from 'path';
-import { sleep } from '../utils/rate-limit.ts';
+import type { NeuroLink } from '@juspay/neurolink';
 
-const LOCATION = process.env.VERTEX_LOCATION ?? 'us-central1';
-
-async function getAccessToken(): Promise<string> {
-  // Use gcloud CLI to get access token (works with ADC and service accounts)
-  const { execa } = await import('execa');
-  const { stdout } = await execa('gcloud', ['auth', 'print-access-token']);
-  return stdout.trim();
+export interface VeoOptions {
+  /** Duration in seconds — Veo 3.1 supports 4, 6, or 8. Defaults to 8. */
+  duration?: 4 | 6 | 8;
+  /** "16:9" landscape or "9:16" portrait. Defaults to "16:9". */
+  aspectRatio?: '16:9' | '9:16';
+  /** Output resolution — "720p" or "1080p". Defaults to "1080p". */
+  resolution?: '720p' | '1080p';
+  /** Generate audio track. Defaults to true. */
+  generateAudio?: boolean;
+  /** Optional input image (Buffer or path). */
+  inputImage?: Buffer | string;
+  /** Vertex AI region override (defaults to env VERTEX_LOCATION or us-central1). */
+  region?: string;
 }
 
 export async function generateClip(
+  nl: NeuroLink,
   prompt: string,
   outputPath: string,
-  options: { duration?: number; aspectRatio?: string; generateAudio?: boolean } = {},
+  options: VeoOptions = {},
 ): Promise<string> {
-  const project = process.env.GOOGLE_CLOUD_PROJECT;
-  if (!project) throw new Error('GOOGLE_CLOUD_PROJECT not set');
+  const aspectRatio = options.aspectRatio ?? '16:9';
+  const length = (options.duration ?? 8) as 4 | 6 | 8;
+  const region = options.region ?? process.env.VERTEX_LOCATION ?? 'us-central1';
 
-  const apiBase = `https://${LOCATION}-aiplatform.googleapis.com/v1/projects/${project}/locations/${LOCATION}`;
-  const token = await getAccessToken();
+  const images: Array<Buffer | string> = [];
+  if (Buffer.isBuffer(options.inputImage)) images.push(options.inputImage);
+  else if (typeof options.inputImage === 'string') images.push(await fs.readFile(options.inputImage));
 
-  console.log(`[Veo] Generating: ${prompt.slice(0, 60)}... (${options.duration ?? 5}s)`);
-
-  // Submit generation request
-  const response = await fetch(`${apiBase}/publishers/google/models/veo-3.1:predict`, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      instances: [{ prompt }],
-      parameters: {
-        sampleCount: 1,
-        durationSeconds: options.duration ?? 5,
-        aspectRatio: options.aspectRatio ?? '16:9',
+  console.log(`[Veo] Generating ${length}s ${aspectRatio} clip: ${prompt.slice(0, 60)}...`);
+  const result = await nl.generate({
+    input: { text: prompt, images: images.length ? images : undefined },
+    provider: 'vertex',
+    region,
+    output: {
+      mode: 'video',
+      video: {
+        resolution: options.resolution ?? '1080p',
+        length,
+        aspectRatio,
+        audio: options.generateAudio ?? true,
       },
-    }),
+    },
   });
 
-  if (!response.ok) throw new Error(`Veo ${response.status}: ${(await response.text()).slice(0, 300)}`);
-
-  const result = await response.json() as Record<string, unknown>;
-
-  // Handle async operation — poll if we get an operation name
-  const operationName = (result as Record<string, string>).name;
-  if (operationName && !((result as Record<string, unknown[]>).predictions)) {
-    console.log(`[Veo] Polling operation: ${operationName}`);
-    for (let i = 0; i < 120; i++) {
-      await sleep(5000);
-      const pollResp = await fetch(`https://${LOCATION}-aiplatform.googleapis.com/v1/${operationName}`, {
-        headers: { 'Authorization': `Bearer ${token}` },
-      });
-      const op = await pollResp.json() as Record<string, unknown>;
-      if (op.done) {
-        const opResult = op.response as Record<string, Array<Record<string, string>>> | undefined;
-        const videoBase64 = opResult?.predictions?.[0]?.video;
-        if (!videoBase64) throw new Error('No video in completed operation');
-        await fs.mkdir(path.dirname(outputPath), { recursive: true });
-        await fs.writeFile(outputPath, Buffer.from(videoBase64, 'base64'));
-        console.log(`[Veo] Saved: ${outputPath}`);
-        return outputPath;
-      }
-      if (op.error) throw new Error(`Veo operation failed: ${JSON.stringify(op.error)}`);
-    }
-    throw new Error('Veo operation timeout after 10 minutes');
-  }
-
-  // Synchronous response
-  const predictions = (result as Record<string, Array<Record<string, string>>>).predictions;
-  const videoBase64 = predictions?.[0]?.video;
-  if (!videoBase64) throw new Error('No video in response');
-
+  const buf = result.video?.data;
+  if (!buf) throw new Error('Veo returned no video buffer');
+  const out = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
-  await fs.writeFile(outputPath, Buffer.from(videoBase64, 'base64'));
-  console.log(`[Veo] Saved: ${outputPath}`);
+  await fs.writeFile(outputPath, out);
+  console.log(`[Veo] Saved: ${outputPath} (${(out.length / 1024).toFixed(0)} KB)`);
   return outputPath;
 }

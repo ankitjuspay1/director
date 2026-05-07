@@ -73,6 +73,21 @@ export interface PipelineOptions {
 
 export async function runPipeline(opts: PipelineOptions = {}): Promise<PipelineState> {
   const neurolink = new NeuroLink();
+
+  // Observability: NeuroLink OTel + Langfuse if env keys present.
+  if (process.env.LANGFUSE_PUBLIC_KEY && process.env.LANGFUSE_SECRET_KEY) {
+    try {
+      const nl = await import('@juspay/neurolink');
+      const init = (nl as unknown as { initializeOpenTelemetry?: () => void | Promise<void> }).initializeOpenTelemetry;
+      if (typeof init === 'function') {
+        await init();
+        console.log('[Observability] OpenTelemetry + Langfuse initialized');
+      }
+    } catch (e) {
+      console.warn('[Observability] Langfuse init skipped:', e instanceof Error ? e.message : e);
+    }
+  }
+
   const outDir = opts.outputDir ?? OUTPUT_DIR;
   await fs.mkdir(outDir, { recursive: true });
 
@@ -171,7 +186,7 @@ async function runPhase(
 
 // Phase implementations
 
-async function phaseVoiceover(_nl: NeuroLink, opts: PipelineOptions): Promise<unknown> {
+async function phaseVoiceover(nl: NeuroLink, opts: PipelineOptions): Promise<unknown> {
   if (opts.dryRun) return { status: 'dry-run' };
   const outDir = opts.outputDir ?? OUTPUT_DIR;
   const provider = opts.provider ?? 'elevenlabs';
@@ -181,6 +196,7 @@ async function phaseVoiceover(_nl: NeuroLink, opts: PipelineOptions): Promise<un
   if (provider === 'openai') return voiceover.openaiTts.generate(text, outputPath);
   if (provider === 'fish') return voiceover.fishAudio.generate(text, outputPath);
   if (provider === 'edgetts') return voiceover.edgetts.generate(text, outputPath);
+  if (provider === 'google-tts') return voiceover.googleTts.generate(nl, text, outputPath);
   return voiceover.elevenlabs.generate(text, outputPath);
 }
 
@@ -202,14 +218,14 @@ async function phaseAvatar(_nl: NeuroLink, opts: PipelineOptions): Promise<unkno
   return didGenerateAvatar(opts.avatarSource, voiceoverPath, outputPath);
 }
 
-async function phaseBroll(_nl: NeuroLink, opts: PipelineOptions): Promise<unknown> {
+async function phaseBroll(nl: NeuroLink, opts: PipelineOptions): Promise<unknown> {
   if (opts.dryRun) return { status: 'dry-run' };
   const outDir = opts.outputDir ?? OUTPUT_DIR;
   const gen = opts.videoGenerator ?? 'kling';
   const outputPath = path.join(outDir, 'broll.mp4');
 
   if (gen === 'runway') return generators.runway.generateClip('Product video B-roll', outputPath);
-  if (gen === 'veo') return generators.veo.generateClip('Product video B-roll', outputPath);
+  if (gen === 'veo') return generators.veo.generateClip(nl, 'Product video B-roll', outputPath);
   if (gen === 'wan-alpha') return generators.wanAlpha.generateRgbaVideo('Product video B-roll', outputPath);
   return generators.kling.generateClip('Product video B-roll', outputPath);
 }
